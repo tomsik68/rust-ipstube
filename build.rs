@@ -79,7 +79,7 @@ fn clock_faces() {
 
     let out = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("cargo sets OUT_DIR"));
     let data =
-        std::fs::canonicalize("../../data").expect("the repository's data/ folder is missing");
+        std::fs::canonicalize("data").expect("the data/ folder with the clock faces is missing");
     let names_path = data.join("clockfaces.txt");
     println!("cargo:rerun-if-changed={}", names_path.display());
     let names = std::fs::read_to_string(&names_path).expect("data/clockfaces.txt is missing");

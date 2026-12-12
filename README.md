@@ -1,9 +1,10 @@
-# EleksTubeHAX in Rust — IPSTube H401/H402 (classic ESP32)
+# rust-ipstube — EleksTubeHAX in Rust for the IPSTube H401/H402 (classic ESP32)
 
-A Rust rewrite of the EleksTubeHAX firmware for the **IPSTube H401/H402 with a
-classic ESP32** (PlatformIO env `IPSTube`), built on
-[esp-idf-svc](https://github.com/esp-rs/esp-idf-svc). It lives next to the C++
-firmware and does not change it.
+A Rust rewrite of the [EleksTubeHAX](https://github.com/aly-fly/EleksTubeHAX)
+firmware for the **IPSTube H401/H402 with a classic ESP32** (EleksTubeHAX
+PlatformIO env `IPSTube`), built on
+[esp-idf-svc](https://github.com/esp-rs/esp-idf-svc). It started inside the
+EleksTubeHAX repository and was split out with its history.
 
 It is not a full port: it drives one clock with its own layout. The ESP32-S3
 version (`IPSTube_Gen3`), the other clock models, the button menu, MQTT/Home
@@ -13,7 +14,7 @@ Assistant and the LED strip mod are not supported.
 
 | Display | Content |
 |---|---|
-| 1–4 | Hours and minutes, drawn with a clock face from `data/` or a built-in font |
+| 1–4 | Hours and minutes, drawn with a clock face from `data/` (from EleksTubeHAX) or a built-in font |
 | 5 | Forecast hour (`NOW`, or `TODAY` / `TOMORROW` above the hour) and its temperature |
 | 6 | Rain/snow type, chance of precipitation and millimetres in that hour |
 
@@ -132,11 +133,12 @@ Windows; Avahi or systemd-resolved on Linux; often missing on Android).
 
 ## Going back to the C++ firmware
 
-Flash the full image of the C++ firmware from the repository (this replaces the
-whole flash, including the partition table and the stored settings):
+Flash the full image of the C++ firmware (`FW_IPSTube_v<version>.bin` from the
+`firmware/` folder or the releases of EleksTubeHAX). This replaces the whole
+flash, including the partition table and the stored settings:
 
 ```sh
-esptool --port <PORT> --before no-reset write-flash 0x0 ../../firmware/FW_IPSTube_v<version>.bin
+esptool --port <PORT> --before no-reset write-flash 0x0 FW_IPSTube_v<version>.bin
 ```
 
 Or restore a full backup made before the first Rust flash with
@@ -155,6 +157,7 @@ Or restore a full backup made before the first Rust flash with
 | `src/settings.rs` | Runtime settings and their NVS storage |
 | `src/web.rs` | Settings page |
 | `build.rs` | Reads `local.env`, checks settings, embeds the clock faces |
+| `data/` | Clock faces from EleksTubeHAX: `clockfaces.txt` and `<face><digit>.bmp` |
 
 Hardware notes found while porting:
 
@@ -165,3 +168,8 @@ Hardware notes found while porting:
 - The enable pin (GPIO4) is active low and dims all displays at once through PWM.
 - WPS stores the router's channel as a hint, which makes the first connect after
   start-up time out; the firmware drops it at start-up.
+
+## License
+
+GPL-3.0-or-later, like EleksTubeHAX, from which this firmware is derived (see
+`LICENSE`). The clock face images in `data/` come from EleksTubeHAX.
