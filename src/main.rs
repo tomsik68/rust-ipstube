@@ -20,11 +20,14 @@
 //!   (blue while the current hour has rain or snow with a chance above 0 %)
 //! - `IPSTUBE_QUIET_HOURS`: `START-END` local hours with the LEDs and the weather displays off
 //!   and no weather fetches, default `22-7`; `none` to disable
+//! - `IPSTUBE_NIGHT_BRIGHTNESS`: display brightness 0..255 during quiet hours, default 20
+//!   (as the C++ TFT_DIMMED_INTENSITY); 0 turns the displays off
 //! - `IPSTUBE_CLOCK_FACE`: digits for displays 1-4: a clock face number from
 //!   `data/clockfaces.txt` (default 1, Nixie Tube; images `data/<face><digit>.bmp`)
 //!   or `font` for the built-in font
 
 mod backlights;
+mod canvas;
 mod ds1302;
 mod net;
 mod weather;
@@ -81,6 +84,7 @@ const OWM_LAT: &str = env_or(option_env!("IPSTUBE_OWM_LAT"), "48.1486");
 const OWM_LON: &str = env_or(option_env!("IPSTUBE_OWM_LON"), "17.1077");
 const BACKLIGHTS: &str = env_or(option_env!("IPSTUBE_BACKLIGHTS"), "on");
 const QUIET_HOURS: &str = env_or(option_env!("IPSTUBE_QUIET_HOURS"), "22-7");
+const NIGHT_BRIGHTNESS: &str = env_or(option_env!("IPSTUBE_NIGHT_BRIGHTNESS"), "20");
 /// LED colours (R, G, B), kept dim: the LEDs sit right behind the glass.
 const LED_ON: (u8, u8, u8) = (40, 12, 0); // warm orange
 const LED_RAIN: (u8, u8, u8) = (0, 10, 60); // blue
@@ -471,6 +475,11 @@ fn main() -> anyhow::Result<()> {
     leds.fill(LED_OFF.0, LED_OFF.1, LED_OFF.2)?;
     let mut led_color = LED_OFF;
     let quiet_hours = parse_quiet_hours(QUIET_HOURS)?;
+    // build.rs has checked the value; the error only guards against a bypassed check.
+    let night_brightness = u32::from(NIGHT_BRIGHTNESS.parse::<u8>().map_err(|_| {
+        anyhow!("IPSTUBE_NIGHT_BRIGHTNESS must be 0..255, not '{NIGHT_BRIGHTNESS}'")
+    })?);
+    let mut brightness = BRIGHTNESS;
 
     // The RTC keeps UTC (as in the C++ firmware) and seeds the system clock until NTP syncs.
     let mut rtc = ds1302::Ds1302::new(pins.gpio21.into(), pins.gpio22.into(), pins.gpio19.into())?;
@@ -481,6 +490,9 @@ fn main() -> anyhow::Result<()> {
         }
         None => log::warn!("RTC holds no valid time; waiting for NTP"),
     }
+
+    // Off-screen image for flicker-free updates; allocated before WiFi takes its share of the heap.
+    let mut canvas = canvas::Canvas::new();
 
     let shared = Arc::new(net::Shared::default());
     {
@@ -515,6 +527,14 @@ fn main() -> anyhow::Result<()> {
 
         let quiet = is_quiet(hour, quiet_hours);
         shared.quiet.store(quiet, Ordering::Release);
+
+        // Night dimming: one PWM on the shared enable pin dims all six displays.
+        let wanted_brightness = if quiet { night_brightness } else { BRIGHTNESS };
+        if wanted_brightness != brightness {
+            log::info!("display brightness {brightness} -> {wanted_brightness}");
+            tft_enable.set_duty(255 - wanted_brightness)?;
+            brightness = wanted_brightness;
+        }
 
         // Backlight LEDs: off in quiet hours, else per mode (build.rs checks the value).
         let wanted = if quiet {
@@ -567,7 +587,9 @@ fn main() -> anyhow::Result<()> {
                 continue;
             }
             cs[i].set_low()?;
-            let drawn = draw_tile(&mut display, tile);
+            // Draw off-screen, then replace the display's content in one transfer.
+            let drawn = draw_tile(&mut canvas, tile)
+                .and_then(|()| canvas.flush(&mut display).map_err(|e| anyhow!("{e:?}")));
             cs[i].set_high()?;
             drawn?;
             shown[i] = Some(tile);

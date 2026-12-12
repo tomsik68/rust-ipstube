@@ -16,6 +16,7 @@ fn main() {
         "IPSTUBE_BACKLIGHTS",
         "IPSTUBE_QUIET_HOURS",
         "IPSTUBE_CLOCK_FACE",
+        "IPSTUBE_NIGHT_BRIGHTNESS",
     ] {
         println!("cargo:rerun-if-env-changed={key}");
     }
@@ -23,6 +24,7 @@ fn main() {
         "IPSTUBE_BACKLIGHTS",
         "IPSTUBE_QUIET_HOURS",
         "IPSTUBE_CLOCK_FACE",
+        "IPSTUBE_NIGHT_BRIGHTNESS",
     ];
     let mut values: Vec<(&str, Option<String>)> = checked
         .iter()
@@ -52,12 +54,14 @@ fn main() {
         let ok = match *key {
             "IPSTUBE_BACKLIGHTS" => matches!(v, "on" | "off" | "rain"),
             "IPSTUBE_CLOCK_FACE" => v == "font" || matches!(v.parse::<u8>(), Ok(1..=9)),
+            "IPSTUBE_NIGHT_BRIGHTNESS" => v.parse::<u8>().is_ok(),
             _ => v == "none" || quiet_hours(v).is_some(),
         };
         if !ok {
             let expected = match *key {
                 "IPSTUBE_BACKLIGHTS" => "'on', 'off' or 'rain'",
                 "IPSTUBE_CLOCK_FACE" => "'font' or a clock face number from data/clockfaces.txt",
+                "IPSTUBE_NIGHT_BRIGHTNESS" => "a display brightness 0..255",
                 _ => "'none' or 'START-END' hours 0..23, e.g. '22-7'",
             };
             panic!("{key} must be {expected}, not '{v}'");
