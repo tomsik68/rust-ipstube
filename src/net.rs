@@ -9,8 +9,10 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::settings::{Settings, Store};
 use esp_idf_svc::eventloop::EspSystemEventLoop;
 use esp_idf_svc::hal::modem::Modem;
+use esp_idf_svc::mdns::EspMdns;
 use esp_idf_svc::nvs::EspDefaultNvsPartition;
 use esp_idf_svc::sntp::{EspSntp, OperatingMode, SntpConf, SyncMode};
 use esp_idf_svc::wifi::{
@@ -41,14 +43,11 @@ const WPS_CONFIG: WpsConfig = WpsConfig {
     },
 };
 
-pub struct Settings {
+/// Network settings fixed at build time.
+pub struct Config {
     pub ssid: &'static str,
     pub password: &'static str,
     pub ntp_server: &'static str,
-    /// OpenWeatherMap position (decimal degrees) and API key; weather is off when the key is empty.
-    pub owm_lat: &'static str,
-    pub owm_lon: &'static str,
-    pub owm_api_key: &'static str,
 }
 
 /// Connection state, for the displays.
@@ -73,6 +72,12 @@ pub struct Shared {
     pub wps_request: AtomicBool,
     /// Set by the display loop during quiet hours: no weather fetches then.
     pub quiet: AtomicBool,
+    /// Runtime settings (web page); location and API key are read for each fetch.
+    settings: Mutex<Settings>,
+    /// Set when the settings changed: the display loop re-reads them.
+    pub settings_changed: AtomicBool,
+    /// Set when the settings changed: fetch the weather again right away.
+    weather_refresh: AtomicBool,
     status: AtomicU8,
 }
 
@@ -89,17 +94,47 @@ impl Shared {
     fn set_status(&self, s: Status) {
         self.status.store(s as u8, Ordering::Release);
     }
+
+    /// A copy of the current settings.
+    pub fn settings(&self) -> anyhow::Result<Settings> {
+        Ok(self
+            .settings
+            .lock()
+            .map_err(|_| anyhow::anyhow!("settings lock poisoned"))?
+            .clone())
+    }
+
+    /// Replaces the settings and tells the display loop; the weather is fetched
+    /// again only when the location or the API key changed.
+    pub fn replace_settings(&self, s: Settings) -> anyhow::Result<()> {
+        let mut current = self
+            .settings
+            .lock()
+            .map_err(|_| anyhow::anyhow!("settings lock poisoned"))?;
+        let source = |c: &Settings| (c.owm_lat.clone(), c.owm_lon.clone(), c.owm_api_key.clone());
+        if source(&current) != source(&s) {
+            self.weather_refresh.store(true, Ordering::Release);
+        }
+        *current = s;
+        self.settings_changed.store(true, Ordering::Release);
+        Ok(())
+    }
 }
 
-/// Starts the network thread.
-pub fn start(modem: Modem, settings: Settings, shared: Arc<Shared>) -> anyhow::Result<()> {
+/// Starts the network thread (WiFi, NTP, weather, mDNS and the settings page).
+pub fn start(
+    modem: Modem,
+    nvs: EspDefaultNvsPartition,
+    config: Config,
+    shared: Arc<Shared>,
+    store: Arc<Store>,
+) -> anyhow::Result<()> {
     let sysloop = EspSystemEventLoop::take()?;
-    let nvs = EspDefaultNvsPartition::take()?;
     std::thread::Builder::new()
         .name("net".into())
         .stack_size(16 * 1024) // TLS handshake for HTTPS needs a deep stack
         .spawn(move || {
-            if let Err(e) = run(modem, sysloop, nvs, &settings, &shared) {
+            if let Err(e) = run(modem, sysloop, nvs, &config, &shared, store) {
                 shared.set_status(Status::Offline);
                 log::error!("network thread stopped: {e:?}");
             }
@@ -146,8 +181,9 @@ fn run(
     modem: Modem,
     sysloop: EspSystemEventLoop,
     nvs: EspDefaultNvsPartition,
-    settings: &Settings,
+    settings: &Config,
     shared: &Arc<Shared>,
+    store: Arc<Store>,
 ) -> anyhow::Result<()> {
     let esp_wifi = EspWifi::new(modem, sysloop.clone(), Some(nvs))?;
     let mut wifi = BlockingWifi::wrap(esp_wifi, sysloop)?;
@@ -201,6 +237,18 @@ fn run(
         log::info!("WiFi: no credentials stored or built in, starting WPS");
         shared.wps_request.store(true, Ordering::Release);
     }
+
+    // mDNS name ipstube.local and the settings page; both kept alive for the whole loop.
+    let mut mdns = EspMdns::take()?;
+    mdns.set_hostname("ipstube")?;
+    mdns.set_instance_name("IPSTube clock")?;
+    mdns.add_service(None, "_http", "_tcp", 80, &[])?;
+    let _web = if crate::settings::WEB_PASSWORD.is_empty() {
+        log::warn!("web: no IPSTUBE_WEB_PASSWORD set, settings page disabled");
+        None
+    } else {
+        Some(crate::web::start(shared.clone(), store)?)
+    };
 
     let sync_shared = shared.clone();
     let conf = SntpConf {
@@ -257,9 +305,18 @@ fn run(
         } else {
             Status::Offline
         });
+        if shared.weather_refresh.swap(false, Ordering::AcqRel) {
+            // Location or key may have changed: drop the old forecast and fetch now.
+            *shared
+                .weather
+                .lock()
+                .map_err(|_| anyhow::anyhow!("weather lock poisoned"))? = None;
+            next_weather = Instant::now();
+        }
         let quiet = shared.quiet.load(Ordering::Acquire);
-        if online && !quiet && !settings.owm_api_key.is_empty() && Instant::now() >= next_weather {
-            match crate::weather::fetch(settings.owm_lat, settings.owm_lon, settings.owm_api_key) {
+        let s = shared.settings()?;
+        if online && !quiet && !s.owm_api_key.is_empty() && Instant::now() >= next_weather {
+            match crate::weather::fetch(&s.owm_lat, &s.owm_lon, &s.owm_api_key) {
                 Ok(w) => {
                     log::info!(
                         "weather: {} hours, now {:?}",

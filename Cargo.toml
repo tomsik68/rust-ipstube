@@ -28,9 +28,14 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 u8g2-fonts = { version = "0.6", features = ["embedded_graphics_textstyle"] }
 tinybmp = "0.6"
+base64 = "0.22"
 
 [build-dependencies]
 embuild = "0.33"
 # Checks the clock face BMPs at build time
 tinybmp = "0.6"
 embedded-graphics = "0.8"
+
+# mDNS (ipstube.local) is an ESP-IDF component from the component registry.
+[[package.metadata.esp-idf-sys.extra_components]]
+remote_component = { name = "espressif/mdns", version = "1.4" }

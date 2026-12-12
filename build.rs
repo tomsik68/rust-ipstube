@@ -17,6 +17,7 @@ fn main() {
         "IPSTUBE_QUIET_HOURS",
         "IPSTUBE_CLOCK_FACE",
         "IPSTUBE_NIGHT_BRIGHTNESS",
+        "IPSTUBE_WEB_PASSWORD",
     ] {
         println!("cargo:rerun-if-env-changed={key}");
     }
@@ -67,25 +68,29 @@ fn main() {
             panic!("{key} must be {expected}, not '{v}'");
         }
     }
-    let face = values
-        .iter()
-        .find(|(k, _)| *k == "IPSTUBE_CLOCK_FACE")
-        .and_then(|(_, v)| v.clone())
-        .unwrap_or_else(|| "1".to_string());
-    clock_face(&face);
+    clock_faces();
 }
 
-/// Writes `$OUT_DIR/clock_face.rs` with the digit images of clock face `face`
-/// (`data/<face><digit>.bmp`, as in the C++ firmware), or none for `font`.
-fn clock_face(face: &str) {
+/// Writes `$OUT_DIR/clock_faces.rs` with every clock face of the repository
+/// (`data/<face><digit>.bmp`, names from `data/clockfaces.txt`), checked here so
+/// a broken image fails the build and not the clock.
+fn clock_faces() {
     use embedded_graphics::{pixelcolor::Rgb565, prelude::OriginDimensions};
 
     let out = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("cargo sets OUT_DIR"));
-    let code = if face == "font" {
-        "pub static CLOCK_FACE: Option<[&[u8]; 10]> = None;\n".to_string()
-    } else {
-        let data =
-            std::fs::canonicalize("../../data").expect("the repository's data/ folder is missing");
+    let data =
+        std::fs::canonicalize("../../data").expect("the repository's data/ folder is missing");
+    let names_path = data.join("clockfaces.txt");
+    println!("cargo:rerun-if-changed={}", names_path.display());
+    let names = std::fs::read_to_string(&names_path).expect("data/clockfaces.txt is missing");
+    let mut faces = Vec::new();
+    for (i, name) in names
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .enumerate()
+    {
+        let face = i + 1;
         let mut files = Vec::new();
         for digit in 0..10 {
             let path = data.join(format!("{face}{digit}.bmp"));
@@ -109,12 +114,13 @@ fn clock_face(face: &str) {
             );
             files.push(format!("include_bytes!({:?})", path.display().to_string()));
         }
-        format!(
-            "pub static CLOCK_FACE: Option<[&[u8]; 10]> = Some([{}]);\n",
-            files.join(", ")
-        )
-    };
-    std::fs::write(out.join("clock_face.rs"), code).expect("cannot write clock_face.rs");
+        faces.push(format!("({:?}, [{}])", name, files.join(", ")));
+    }
+    let code = format!(
+        "pub static CLOCK_FACES: &[(&str, [&[u8]; 10])] = &[{}];\n",
+        faces.join(",\n")
+    );
+    std::fs::write(out.join("clock_faces.rs"), code).expect("cannot write clock_faces.rs");
 }
 
 /// Parses `START-END` (hours 0..=23); same rule as the firmware.
