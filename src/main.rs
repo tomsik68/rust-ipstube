@@ -1,7 +1,9 @@
 //! EleksTubeHAX in Rust, first step: IPSTube H401/H402 with a classic ESP32.
 //!
-//! Layout (left to right): HH MM on the first four displays, then the current
-//! temperature and the 12-hour precipitation outlook from OpenWeatherMap. Time comes from the DS1302 RTC (UTC) at boot and from NTP once WiFi is
+//! Layout (left to right): HH MM on the first four displays, then an hourly
+//! forecast (OpenWeatherMap One Call 3.0) that steps from now to now+12 h every
+//! 5 seconds: display 5 shows the hour and its temperature, display 6 the
+//! chance and amount of precipitation in that hour. Time comes from the DS1302 RTC (UTC) at boot and from NTP once WiFi is
 //! up; every NTP sync is written back to the RTC. Menu, clock faces and MQTT
 //! are not ported yet.
 //!
@@ -12,7 +14,9 @@
 //! - `IPSTUBE_TZ`: POSIX time zone, e.g. `CET-1CEST,M3.5.0,M10.5.0/3` (default `UTC0`)
 //! - `IPSTUBE_NTP_SERVER`: default `pool.ntp.org`
 //! - `IPSTUBE_OWM_API_KEY`: OpenWeatherMap API key; without it the weather displays show `--`
-//! - `IPSTUBE_OWM_CITY`: city query, default `Bratislava,SK`
+//!   (needs the One Call 3.0 subscription)
+//! - `IPSTUBE_OWM_LAT`, `IPSTUBE_OWM_LON`: position, default Bratislava (48.1486, 17.1077)
+//! - `IPSTUBE_BACKLIGHTS`: `on` (default) or `off` for the LEDs behind the displays
 
 mod backlights;
 mod ds1302;
@@ -44,7 +48,7 @@ use u8g2_fonts::{fonts, FontRenderer};
 const BRIGHTNESS: u32 = 200;
 const DIGIT_COLOR: Rgb565 = Rgb565::new(31, 40, 4); // warm orange
 const LABEL_COLOR: Rgb565 = Rgb565::new(20, 40, 20); // grey
-const GEAR_COLOR: Rgb565 = Rgb565::new(4, 40, 31); // blue: wear rain- or snow-proof clothes
+const WET_COLOR: Rgb565 = Rgb565::new(4, 40, 31); // blue: precipitation likely
 
 const fn env_or(value: Option<&'static str>, default: &'static str) -> &'static str {
     match value {
@@ -57,16 +61,22 @@ const WIFI_PASSWORD: &str = env_or(option_env!("IPSTUBE_WIFI_PASSWORD"), "");
 const TZ: &str = env_or(option_env!("IPSTUBE_TZ"), "UTC0");
 const NTP_SERVER: &str = env_or(option_env!("IPSTUBE_NTP_SERVER"), "pool.ntp.org");
 const OWM_API_KEY: &str = env_or(option_env!("IPSTUBE_OWM_API_KEY"), "");
-const OWM_CITY: &str = env_or(option_env!("IPSTUBE_OWM_CITY"), "Bratislava,SK");
+const OWM_LAT: &str = env_or(option_env!("IPSTUBE_OWM_LAT"), "48.1486");
+const OWM_LON: &str = env_or(option_env!("IPSTUBE_OWM_LON"), "17.1077");
+const BACKLIGHTS: &str = env_or(option_env!("IPSTUBE_BACKLIGHTS"), "on");
+/// Seconds each forecast hour stays on the weather displays.
+const HOUR_STEP_SECS: i64 = 5;
+/// Chance of precipitation (%) from which the value turns blue.
+const WET_POP_PCT: u8 = 40;
 
 /// What one display shows. Values are kept rounded, so a redraw happens only when the text changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tile {
     Digit(u8),
-    /// Whole °C, `None` = no data yet.
-    Temperature(Option<i32>),
-    /// 12-hour outlook, `None` = no data yet.
-    Outlook(Option<OutlookTile>),
+    /// Forecast hour and its temperature, `None` = no data yet.
+    HourTemp(Option<HourTemp>),
+    /// Precipitation in the forecast hour, `None` = no data yet.
+    HourPrecip(Option<HourPrecip>),
     /// Two lines of status text (e.g. while WPS runs).
     Message(&'static str, &'static str),
 }
@@ -74,24 +84,49 @@ enum Tile {
 /// Holding the button this long starts WPS.
 const WPS_HOLD: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// The 12-hour outlook as shown: chance in %, total in tenths of mm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct OutlookTile {
-    pop_pct: u8,
-    mm_tenths: i32,
-    kind: weather::Kind,
-    gear: bool,
+struct HourTemp {
+    /// `None` for the current hour (shown as NOW), else the local start hour.
+    hour: Option<u8>,
+    /// Whole °C.
+    temp: i32,
 }
 
-impl From<weather::Outlook> for OutlookTile {
-    fn from(o: weather::Outlook) -> Self {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HourPrecip {
+    pop_pct: u8,
+    /// Tenths of mm.
+    mm_tenths: i32,
+    kind: weather::Kind,
+}
+
+impl HourPrecip {
+    fn from_hour(h: &weather::Hour) -> Self {
         Self {
-            pop_pct: (o.max_pop * 100.0).round().clamp(0.0, 100.0) as u8,
-            mm_tenths: (o.total_mm * 10.0).round() as i32,
-            kind: o.kind,
-            gear: o.needs_gear(),
+            pop_pct: (h.pop * 100.0).round().clamp(0.0, 100.0) as u8,
+            mm_tenths: (h.precip_mm * 10.0).round() as i32,
+            kind: h.kind,
         }
     }
+}
+
+/// The two weather tiles for the forecast step shown at `now`.
+fn forecast_tiles(weather: Option<&weather::Weather>, now: i64) -> (Tile, Tile) {
+    let Some(w) = weather.filter(|w| !w.hours.is_empty()) else {
+        return (Tile::HourTemp(None), Tile::HourPrecip(None));
+    };
+    // Skip hours that are already over (data can be up to 10 minutes old).
+    let upcoming: Vec<&weather::Hour> = w.hours.iter().filter(|h| h.start + 3600 > now).collect();
+    let Some(&first) = upcoming.first() else {
+        return (Tile::HourTemp(None), Tile::HourPrecip(None));
+    };
+    let step = (now / HOUR_STEP_SECS).rem_euclid(upcoming.len() as i64) as usize;
+    let h = upcoming[step];
+    let hour = (h.start != first.start).then(|| local_hms(h.start).0);
+    (
+        Tile::HourTemp(Some(HourTemp { hour, temp: h.temp_c.round() as i32 })),
+        Tile::HourPrecip(Some(HourPrecip::from_hour(h))),
+    )
 }
 
 /// Draws one tile on the currently selected display.
@@ -120,31 +155,28 @@ where
     let label = FontRenderer::new::<fonts::u8g2_font_helvB14_tf>();
     match tile {
         Tile::Digit(d) => center(&big, &d.to_string(), 120, DIGIT_COLOR, display),
-        Tile::Temperature(t) => {
-            center(&label, "TEMP", 40, LABEL_COLOR, display)?;
-            let text = t.map_or_else(|| "--".to_string(), |t| format!("{t}\u{b0}"));
-            center(&value, &text, 120, DIGIT_COLOR, display)?;
-            center(&label, "\u{b0}C", 200, LABEL_COLOR, display)
-        }
         Tile::Message(big_text, small_text) => {
-            center(&value, big_text, 110, GEAR_COLOR, display)?;
+            center(&value, big_text, 110, WET_COLOR, display)?;
             center(&label, small_text, 170, LABEL_COLOR, display)
         }
-        Tile::Outlook(None) => {
-            center(&label, "12H", 40, LABEL_COLOR, display)?;
-            center(&value, "--", 120, DIGIT_COLOR, display)
+        Tile::HourTemp(None) | Tile::HourPrecip(None) => center(&value, "--", 120, DIGIT_COLOR, display),
+        Tile::HourTemp(Some(t)) => {
+            let when = t.hour.map_or_else(|| "NOW".to_string(), |h| format!("{h:02}:00"));
+            center(&label, &when, 40, LABEL_COLOR, display)?;
+            center(&value, &format!("{}\u{b0}", t.temp), 120, DIGIT_COLOR, display)?;
+            center(&label, "\u{b0}C", 200, LABEL_COLOR, display)
         }
-        Tile::Outlook(Some(o)) => {
-            let title = match o.kind {
-                weather::Kind::Dry => "12H DRY",
-                weather::Kind::Rain => "12H RAIN",
-                weather::Kind::Snow => "12H SNOW",
-                weather::Kind::Mixed => "12H SLEET",
+        Tile::HourPrecip(Some(p)) => {
+            let title = match p.kind {
+                weather::Kind::Dry => "DRY",
+                weather::Kind::Rain => "RAIN",
+                weather::Kind::Snow => "SNOW",
+                weather::Kind::Mixed => "SLEET",
             };
-            let color = if o.gear { GEAR_COLOR } else { DIGIT_COLOR };
+            let color = if p.pop_pct >= WET_POP_PCT { WET_COLOR } else { DIGIT_COLOR };
             center(&label, title, 40, LABEL_COLOR, display)?;
-            center(&value, &format!("{}%", o.pop_pct), 120, color, display)?;
-            center(&label, &format!("{}.{} mm", o.mm_tenths / 10, o.mm_tenths % 10), 200, LABEL_COLOR, display)
+            center(&value, &format!("{}%", p.pop_pct), 120, color, display)?;
+            center(&label, &format!("{}.{} mm", p.mm_tenths / 10, p.mm_tenths % 10), 200, LABEL_COLOR, display)
         }
     }
 }
@@ -228,7 +260,13 @@ fn main() -> anyhow::Result<()> {
     tft_enable.set_duty(255 - BRIGHTNESS)?;
 
     let mut leds = backlights::Backlights::new(p.rmt.channel0, pins.gpio5)?;
-    leds.fill(40, 12, 0)?;
+    // build.rs only lets "on" and "off" through. "off" still writes black:
+    // the LEDs keep their last colour across a reset.
+    if BACKLIGHTS == "off" {
+        leds.fill(0, 0, 0)?;
+    } else {
+        leds.fill(40, 12, 0)?;
+    }
 
     // The RTC keeps UTC (as in the C++ firmware) and seeds the system clock until NTP syncs.
     let mut rtc = ds1302::Ds1302::new(pins.gpio21.into(), pins.gpio22.into(), pins.gpio19.into())?;
@@ -242,7 +280,7 @@ fn main() -> anyhow::Result<()> {
 
     let shared = Arc::new(net::Shared::default());
     {
-        let settings = net::Settings { ssid: WIFI_SSID, password: WIFI_PASSWORD, ntp_server: NTP_SERVER, owm_city: OWM_CITY, owm_api_key: OWM_API_KEY };
+        let settings = net::Settings { ssid: WIFI_SSID, password: WIFI_PASSWORD, ntp_server: NTP_SERVER, owm_lat: OWM_LAT, owm_lon: OWM_LON, owm_api_key: OWM_API_KEY };
         net::start(p.modem, settings, shared.clone())?;
     }
 
@@ -263,18 +301,14 @@ fn main() -> anyhow::Result<()> {
         }
 
         let (hour, minute, _) = local_hms(now);
-        let weather = *shared.weather.lock().map_err(|_| anyhow!("weather lock poisoned"))?;
-        // Index 0 is the rightmost display, 5 the leftmost.
-        let (tile_temp, tile_outlook) = if shared.status() == net::Status::Wps {
+        let (tile_temp, tile_precip) = if shared.status() == net::Status::Wps {
             (Tile::Message("WPS", "push router"), Tile::Message("WPS", "button now"))
         } else {
-            (
-                Tile::Temperature(weather.map(|w| w.temp_c.round() as i32)),
-                Tile::Outlook(weather.map(|w| w.outlook.into())),
-            )
+            let weather = shared.weather.lock().map_err(|_| anyhow!("weather lock poisoned"))?;
+            forecast_tiles(weather.as_ref(), now)
         };
         let tiles = [
-            tile_outlook,
+            tile_precip,
             tile_temp,
             Tile::Digit(minute % 10),
             Tile::Digit(minute / 10),

@@ -20,7 +20,7 @@ use esp_idf_svc::wifi::{
 
 /// Seconds between reconnect attempts (same as the C++ default WIFI_RETRY_CONNECTION_SEC).
 const RETRY: Duration = Duration::from_secs(15);
-/// Weather refresh interval (OpenWeatherMap updates current data about every 10 minutes).
+/// Weather refresh interval: 144 calls/day, well inside One Call's 1,000 free calls.
 const WEATHER_INTERVAL: Duration = Duration::from_secs(600);
 /// How often the thread looks for a WPS request while idle.
 const TICK: Duration = Duration::from_millis(250);
@@ -39,8 +39,9 @@ pub struct Settings {
     pub ssid: &'static str,
     pub password: &'static str,
     pub ntp_server: &'static str,
-    /// OpenWeatherMap city query and API key; weather is off when the key is empty.
-    pub owm_city: &'static str,
+    /// OpenWeatherMap position (decimal degrees) and API key; weather is off when the key is empty.
+    pub owm_lat: &'static str,
+    pub owm_lon: &'static str,
     pub owm_api_key: &'static str,
 }
 
@@ -199,9 +200,9 @@ fn run(
         let online = wifi.is_connected().unwrap_or(false);
         shared.set_status(if online { Status::Online } else { Status::Offline });
         if online && !settings.owm_api_key.is_empty() && Instant::now() >= next_weather {
-            match crate::weather::fetch(settings.owm_city, settings.owm_api_key) {
+            match crate::weather::fetch(settings.owm_lat, settings.owm_lon, settings.owm_api_key) {
                 Ok(w) => {
-                    log::info!("weather: {w:?}");
+                    log::info!("weather: {} hours, now {:?}", w.hours.len(), w.hours.first());
                     *shared.weather.lock().map_err(|_| anyhow::anyhow!("weather lock poisoned"))? = Some(w);
                     next_weather = Instant::now() + WEATHER_INTERVAL;
                 }
