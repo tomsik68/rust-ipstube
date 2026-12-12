@@ -26,8 +26,15 @@ pub struct DateTime {
 impl DateTime {
     /// Seconds since 1970-01-01 00:00:00.
     pub fn to_unix(self) -> i64 {
-        let days = days_from_civil(i64::from(self.year), u32::from(self.month), u32::from(self.day));
-        days * 86_400 + i64::from(self.hour) * 3600 + i64::from(self.minute) * 60 + i64::from(self.second)
+        let days = days_from_civil(
+            i64::from(self.year),
+            u32::from(self.month),
+            u32::from(self.day),
+        );
+        days * 86_400
+            + i64::from(self.hour) * 3600
+            + i64::from(self.minute) * 60
+            + i64::from(self.second)
     }
 
     pub fn from_unix(t: i64) -> Self {
@@ -94,7 +101,11 @@ impl Ds1302 {
         let mut sclk = PinDriver::output(sclk)?;
         ce.set_low()?;
         sclk.set_low()?;
-        Ok(Self { ce, sclk, io: Some(Io::Out(PinDriver::output(io)?)) })
+        Ok(Self {
+            ce,
+            sclk,
+            io: Some(Io::Out(PinDriver::output(io)?)),
+        })
     }
 
     fn output(&mut self) -> anyhow::Result<&mut PinDriver<'static, AnyIOPin, Output>> {
@@ -153,7 +164,10 @@ impl Ds1302 {
         Ok(byte)
     }
 
-    fn transaction<R>(&mut self, f: impl FnOnce(&mut Self) -> anyhow::Result<R>) -> anyhow::Result<R> {
+    fn transaction<R>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> anyhow::Result<R>,
+    ) -> anyhow::Result<R> {
         self.sclk.set_low()?;
         self.ce.set_high()?;
         Ets::delay_us(4);
@@ -179,7 +193,11 @@ impl Ds1302 {
         let hour = if regs[2] & 0x80 != 0 {
             // 12-hour mode: bit 5 is PM
             let h = bcd_to_bin(regs[2] & 0x1F) % 12;
-            if regs[2] & 0x20 != 0 { h + 12 } else { h }
+            if regs[2] & 0x20 != 0 {
+                h + 12
+            } else {
+                h
+            }
         } else {
             bcd_to_bin(regs[2] & 0x3F)
         };
@@ -191,7 +209,11 @@ impl Ds1302 {
             month: bcd_to_bin(regs[4] & 0x1F),
             year: 2000 + u16::from(bcd_to_bin(regs[6])),
         };
-        let valid = (1..=12).contains(&dt.month) && (1..=31).contains(&dt.day) && dt.hour < 24 && dt.minute < 60 && dt.second < 60;
+        let valid = (1..=12).contains(&dt.month)
+            && (1..=31).contains(&dt.day)
+            && dt.hour < 24
+            && dt.minute < 60
+            && dt.second < 60;
         Ok(valid.then_some(dt))
     }
 
@@ -225,8 +247,26 @@ mod tests {
 
     #[test]
     fn unix_round_trip() {
-        let dt = DateTime { year: 2026, month: 12, day: 12, hour: 13, minute: 45, second: 7 };
+        let dt = DateTime {
+            year: 2026,
+            month: 12,
+            day: 12,
+            hour: 13,
+            minute: 45,
+            second: 7,
+        };
         assert_eq!(DateTime::from_unix(dt.to_unix()), dt);
-        assert_eq!(DateTime { year: 1970, month: 1, day: 1, hour: 0, minute: 0, second: 0 }.to_unix(), 0);
+        assert_eq!(
+            DateTime {
+                year: 1970,
+                month: 1,
+                day: 1,
+                hour: 0,
+                minute: 0,
+                second: 0
+            }
+            .to_unix(),
+            0
+        );
     }
 }

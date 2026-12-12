@@ -1,14 +1,17 @@
 //! Hourly forecast from the OpenWeatherMap One Call API 3.0 (metric units).
 //!
 //! Needs the "One Call by Call" subscription for the API key (1,000 calls/day
-//! free). One call returns 48 hours; the clock keeps the current hour plus 12.
+//! free). One call returns 48 hours; the clock keeps a few more than it shows,
+//! so the current hour plus 12 stay available until the next fetch.
 
 use embedded_svc::http::client::Client;
 use esp_idf_svc::http::client::{Configuration, EspHttpConnection};
 use serde::Deserialize;
 
-/// Hours kept: the current one plus the next 12.
+/// Hours shown: the current one plus the next 12.
 pub const HOURS: usize = 13;
+/// Hours kept from a fetch: enough to still show [`HOURS`] when the data is a few hours old.
+const KEPT: usize = HOURS + 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -33,7 +36,7 @@ pub struct Hour {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Weather {
-    /// Up to [`HOURS`] entries, the current hour first.
+    /// Up to `HOURS + 3` entries, oldest first; may start with hours that are already over.
     pub hours: Vec<Hour>,
 }
 
@@ -55,19 +58,19 @@ struct RawHour {
 }
 
 #[derive(Deserialize)]
+struct Condition {
+    main: String,
+}
+
+#[derive(Deserialize)]
 struct Precip1h {
     #[serde(rename = "1h", default)]
     one_hour: f32,
 }
 
-#[derive(Deserialize)]
-struct Condition {
-    main: String,
-}
-
 impl From<RawHour> for Hour {
     fn from(h: RawHour) -> Self {
-        let rain_mm = h.rain.map_or(0.0, |p| p.one_hour);
+        let rain_mm = h.rain.map_or(0.0, |p| p.one_hour); // absent = none expected
         let snow_mm = h.snow.map_or(0.0, |p| p.one_hour);
         let cond = |names: &[&str]| h.weather.iter().any(|c| names.contains(&c.main.as_str()));
         let rain = rain_mm > 0.0 || cond(&["Rain", "Drizzle", "Thunderstorm"]);
@@ -79,7 +82,13 @@ impl From<RawHour> for Hour {
             (false, false) if h.pop > 0.0 => Kind::Rain, // a chance without a condition: treat as rain
             (false, false) => Kind::Dry,
         };
-        Hour { start: h.dt, temp_c: h.temp, pop: h.pop, precip_mm: rain_mm + snow_mm, kind }
+        Hour {
+            start: h.dt,
+            temp_c: h.temp,
+            pop: h.pop,
+            precip_mm: rain_mm + snow_mm,
+            kind,
+        }
     }
 }
 
@@ -114,5 +123,12 @@ pub fn fetch(lat: &str, lon: &str, api_key: &str) -> anyhow::Result<Weather> {
         "https://api.openweathermap.org/data/3.0/onecall?lat={lat}&lon={lon}&exclude=current,minutely,daily,alerts&units=metric&appid={api_key}"
     );
     let response: Response = serde_json::from_slice(&get(&url)?)?;
-    Ok(Weather { hours: response.hourly.into_iter().take(HOURS).map(Hour::from).collect() })
+    Ok(Weather {
+        hours: response
+            .hourly
+            .into_iter()
+            .take(KEPT)
+            .map(Hour::from)
+            .collect(),
+    })
 }

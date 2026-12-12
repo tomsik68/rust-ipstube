@@ -384,6 +384,7 @@ dependencies = [
  "mipidsi",
  "serde",
  "serde_json",
+ "tinybmp",
  "u8g2-fonts",
 ]
 
@@ -1399,6 +1400,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "tinybmp"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df43af2cb7b369009aa14144959bb4f2720ab62034c9073242f2d3a186c2edb6"
+dependencies = [
+ "embedded-graphics",
 ]
 
 [[package]]

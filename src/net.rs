@@ -14,12 +14,18 @@ use esp_idf_svc::hal::modem::Modem;
 use esp_idf_svc::nvs::EspDefaultNvsPartition;
 use esp_idf_svc::sntp::{EspSntp, OperatingMode, SntpConf, SyncMode};
 use esp_idf_svc::wifi::{
-    AuthMethod, BlockingWifi, ClientConfiguration, Configuration, EspWifi, WpsConfig, WpsFactoryInfo, WpsStatus,
-    WpsType,
+    AuthMethod, BlockingWifi, ClientConfiguration, Configuration, EspWifi, WpsConfig,
+    WpsFactoryInfo, WpsStatus, WpsType,
 };
 
 /// Seconds between reconnect attempts (same as the C++ default WIFI_RETRY_CONNECTION_SEC).
 const RETRY: Duration = Duration::from_secs(15);
+/// The first attempt after start-up often fails without the driver doing anything:
+/// retry quickly a few times before falling back to RETRY.
+const FAST_RETRY: Duration = Duration::from_secs(2);
+const FAST_RETRIES: u32 = 3;
+/// Settling time between starting the driver and the first connect.
+const START_SETTLE: Duration = Duration::from_millis(500);
 /// Weather refresh interval: 144 calls/day, well inside One Call's 1,000 free calls.
 const WEATHER_INTERVAL: Duration = Duration::from_secs(600);
 /// How often the thread looks for a WPS request while idle.
@@ -65,6 +71,8 @@ pub struct Shared {
     pub weather: Mutex<Option<crate::weather::Weather>>,
     /// Set by the display loop when the button is held; cleared when WPS starts.
     pub wps_request: AtomicBool,
+    /// Set by the display loop during quiet hours: no weather fetches then.
+    pub quiet: AtomicBool,
     status: AtomicU8,
 }
 
@@ -114,8 +122,14 @@ fn run_wps(wifi: &mut BlockingWifi<EspWifi<'static>>, shared: &Shared) -> anyhow
         WpsStatus::SuccessConnected => log::info!("WPS: received credentials"),
         WpsStatus::SuccessMultipleAccessPoints(creds) => {
             // Several networks offered: take the first one.
-            let first = creds.first().ok_or_else(|| anyhow::anyhow!("WPS returned an empty credential list"))?;
-            log::info!("WPS: {} networks offered, using '{}'", creds.len(), first.ssid);
+            let first = creds
+                .first()
+                .ok_or_else(|| anyhow::anyhow!("WPS returned an empty credential list"))?;
+            log::info!(
+                "WPS: {} networks offered, using '{}'",
+                creds.len(),
+                first.ssid
+            );
             wifi.set_configuration(&Configuration::Client(ClientConfiguration {
                 ssid: first.ssid.clone(),
                 password: first.passphrase.clone(),
@@ -142,21 +156,47 @@ fn run(
         if c.ssid.starts_with("__") && c.ssid.ends_with("__") {
             log::warn!("WiFi: removing stored placeholder SSID");
             wifi.set_configuration(&Configuration::Client(ClientConfiguration::default()))?;
+        } else if c.channel.is_some() {
+            // WPS stores the router's channel as a hint; with it the first connect after
+            // start-up times out without the driver doing anything. Scan instead.
+            log::info!("WiFi: dropping the stored channel hint");
+            wifi.set_configuration(&Configuration::Client(ClientConfiguration {
+                channel: None,
+                ..c
+            }))?;
         }
     }
     if !has_credentials(&wifi)? && !settings.ssid.is_empty() {
         log::info!("WiFi: no stored credentials, using the built-in SSID");
         wifi.set_configuration(&Configuration::Client(ClientConfiguration {
-            ssid: settings.ssid.try_into().map_err(|()| anyhow::anyhow!("WiFi SSID longer than 32 bytes"))?,
+            ssid: settings
+                .ssid
+                .try_into()
+                .map_err(|()| anyhow::anyhow!("WiFi SSID longer than 32 bytes"))?,
             password: settings
                 .password
                 .try_into()
                 .map_err(|()| anyhow::anyhow!("WiFi password longer than 64 bytes"))?,
-            auth_method: if settings.password.is_empty() { AuthMethod::None } else { AuthMethod::WPA2Personal },
+            auth_method: if settings.password.is_empty() {
+                AuthMethod::None
+            } else {
+                AuthMethod::WPA2Personal
+            },
             ..Default::default()
         }))?;
     }
     wifi.start()?;
+    std::thread::sleep(START_SETTLE);
+    if let Configuration::Client(c) = wifi.get_configuration()? {
+        // Diagnostics only: never log the SSID or the password.
+        log::info!(
+            "WiFi: stored config: channel {:?}, bssid set {}, auth {:?}, scan {:?}",
+            c.channel,
+            c.bssid.is_some(),
+            c.auth_method,
+            c.scan_method
+        );
+    }
     if !has_credentials(&wifi)? {
         log::info!("WiFi: no credentials stored or built in, starting WPS");
         shared.wps_request.store(true, Ordering::Release);
@@ -169,14 +209,18 @@ fn run(
         sync_mode: SyncMode::Immediate,
     };
     // Kept alive for the whole loop: dropping it stops SNTP.
-    let _sntp = EspSntp::new_with_callback(&conf, move |_| sync_shared.ntp_synced.store(true, Ordering::Release))?;
+    let _sntp = EspSntp::new_with_callback(&conf, move |_| {
+        sync_shared.ntp_synced.store(true, Ordering::Release)
+    })?;
 
     let mut next_connect = Instant::now();
+    let mut failures: u32 = 0;
     let mut next_weather = Instant::now();
     loop {
         if shared.wps_request.swap(false, Ordering::AcqRel) {
             run_wps(&mut wifi, shared)?;
             next_connect = Instant::now();
+            failures = 0;
         }
 
         let online = wifi.is_connected().unwrap_or(false);
@@ -188,22 +232,44 @@ fn run(
                     let ip = wifi.wifi().sta_netif().get_ip_info()?;
                     log::info!("WiFi: connected, IP {}", ip.ip);
                     next_weather = Instant::now();
+                    failures = 0;
                 }
                 Err(e) => {
-                    log::warn!("WiFi: connect failed ({e}), retrying in {} s", RETRY.as_secs());
+                    failures += 1;
+                    let wait = if failures <= FAST_RETRIES {
+                        FAST_RETRY
+                    } else {
+                        RETRY
+                    };
+                    log::warn!(
+                        "WiFi: connect failed ({e}), retrying in {} s",
+                        wait.as_secs()
+                    );
                     let _ = wifi.disconnect();
-                    next_connect = Instant::now() + RETRY;
+                    next_connect = Instant::now() + wait;
                 }
             }
         }
 
         let online = wifi.is_connected().unwrap_or(false);
-        shared.set_status(if online { Status::Online } else { Status::Offline });
-        if online && !settings.owm_api_key.is_empty() && Instant::now() >= next_weather {
+        shared.set_status(if online {
+            Status::Online
+        } else {
+            Status::Offline
+        });
+        let quiet = shared.quiet.load(Ordering::Acquire);
+        if online && !quiet && !settings.owm_api_key.is_empty() && Instant::now() >= next_weather {
             match crate::weather::fetch(settings.owm_lat, settings.owm_lon, settings.owm_api_key) {
                 Ok(w) => {
-                    log::info!("weather: {} hours, now {:?}", w.hours.len(), w.hours.first());
-                    *shared.weather.lock().map_err(|_| anyhow::anyhow!("weather lock poisoned"))? = Some(w);
+                    log::info!(
+                        "weather: {} hours, now {:?}",
+                        w.hours.len(),
+                        w.hours.first()
+                    );
+                    *shared
+                        .weather
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("weather lock poisoned"))? = Some(w);
                     next_weather = Instant::now() + WEATHER_INTERVAL;
                 }
                 Err(e) => {
