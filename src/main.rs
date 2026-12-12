@@ -1,21 +1,39 @@
 //! EleksTubeHAX in Rust, first step: IPSTube H401/H402 with a classic ESP32.
 //!
-//! Shows HH MM SS from the DS1302 RTC on the six ST7789 displays and lights the
-//! backlight LEDs. WiFi/NTP, menu, clock faces and MQTT are not ported yet.
+//! Layout (left to right): HH MM on the first four displays, then the current
+//! temperature and the 12-hour precipitation outlook from OpenWeatherMap. Time comes from the DS1302 RTC (UTC) at boot and from NTP once WiFi is
+//! up; every NTP sync is written back to the RTC. Menu, clock faces and MQTT
+//! are not ported yet.
+//!
+//! Build-time settings, from environment variables or the git-ignored `local.env`
+//! (see `local.env.example`):
+//! - `IPSTUBE_WIFI_SSID`, `IPSTUBE_WIFI_PASSWORD`: optional fallback WiFi; normally set up with WPS
+//!   (starts on its own without credentials, or hold the button for 3 seconds)
+//! - `IPSTUBE_TZ`: POSIX time zone, e.g. `CET-1CEST,M3.5.0,M10.5.0/3` (default `UTC0`)
+//! - `IPSTUBE_NTP_SERVER`: default `pool.ntp.org`
+//! - `IPSTUBE_OWM_API_KEY`: OpenWeatherMap API key; without it the weather displays show `--`
+//! - `IPSTUBE_OWM_CITY`: city query, default `Bratislava,SK`
 
 mod backlights;
 mod ds1302;
+mod net;
+mod weather;
+
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::anyhow;
 use embedded_graphics::pixelcolor::Rgb565;
 use embedded_graphics::prelude::*;
 use embedded_graphics::primitives::Rectangle;
 use esp_idf_svc::hal::delay::{Ets, FreeRtos};
-use esp_idf_svc::hal::gpio::{AnyIOPin, AnyOutputPin, Output, PinDriver};
+use esp_idf_svc::hal::gpio::{AnyIOPin, AnyOutputPin, Output, PinDriver, Pull};
 use esp_idf_svc::hal::ledc::{config::TimerConfig, LedcDriver, LedcTimerDriver, Resolution};
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::hal::prelude::*;
 use esp_idf_svc::hal::spi::{config::Config as SpiConfig, config::Duplex, config::MODE_3, SpiDeviceDriver, SpiDriver, SpiDriverConfig};
+use esp_idf_svc::sys;
 use mipidsi::interface::SpiInterface;
 use mipidsi::models::ST7789;
 use mipidsi::options::ColorInversion;
@@ -24,22 +42,141 @@ use u8g2_fonts::{fonts, FontRenderer};
 
 /// Display brightness 0..=255. The enable pin is active low, so the PWM duty is inverted.
 const BRIGHTNESS: u32 = 200;
-/// Offset from the UTC kept in the RTC, in minutes. Set at build time:
-/// `IPSTUBE_TZ_OFFSET_MIN=60 cargo build --release`.
-const TZ_OFFSET_MIN: &str = match option_env!("IPSTUBE_TZ_OFFSET_MIN") {
-    Some(v) => v,
-    None => "0",
-};
 const DIGIT_COLOR: Rgb565 = Rgb565::new(31, 40, 4); // warm orange
+const LABEL_COLOR: Rgb565 = Rgb565::new(20, 40, 20); // grey
+const GEAR_COLOR: Rgb565 = Rgb565::new(4, 40, 31); // blue: wear rain- or snow-proof clothes
+
+const fn env_or(value: Option<&'static str>, default: &'static str) -> &'static str {
+    match value {
+        Some(v) => v,
+        None => default,
+    }
+}
+const WIFI_SSID: &str = env_or(option_env!("IPSTUBE_WIFI_SSID"), "");
+const WIFI_PASSWORD: &str = env_or(option_env!("IPSTUBE_WIFI_PASSWORD"), "");
+const TZ: &str = env_or(option_env!("IPSTUBE_TZ"), "UTC0");
+const NTP_SERVER: &str = env_or(option_env!("IPSTUBE_NTP_SERVER"), "pool.ntp.org");
+const OWM_API_KEY: &str = env_or(option_env!("IPSTUBE_OWM_API_KEY"), "");
+const OWM_CITY: &str = env_or(option_env!("IPSTUBE_OWM_CITY"), "Bratislava,SK");
+
+/// What one display shows. Values are kept rounded, so a redraw happens only when the text changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tile {
+    Digit(u8),
+    /// Whole °C, `None` = no data yet.
+    Temperature(Option<i32>),
+    /// 12-hour outlook, `None` = no data yet.
+    Outlook(Option<OutlookTile>),
+    /// Two lines of status text (e.g. while WPS runs).
+    Message(&'static str, &'static str),
+}
+
+/// Holding the button this long starts WPS.
+const WPS_HOLD: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The 12-hour outlook as shown: chance in %, total in tenths of mm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OutlookTile {
+    pop_pct: u8,
+    mm_tenths: i32,
+    kind: weather::Kind,
+    gear: bool,
+}
+
+impl From<weather::Outlook> for OutlookTile {
+    fn from(o: weather::Outlook) -> Self {
+        Self {
+            pop_pct: (o.max_pop * 100.0).round().clamp(0.0, 100.0) as u8,
+            mm_tenths: (o.total_mm * 10.0).round() as i32,
+            kind: o.kind,
+            gear: o.needs_gear(),
+        }
+    }
+}
+
+/// Draws one tile on the currently selected display.
+fn draw_tile<D>(display: &mut D, tile: Tile) -> anyhow::Result<()>
+where
+    D: DrawTarget<Color = Rgb565>,
+    D::Error: core::fmt::Debug,
+{
+    let area = Rectangle::new(Point::zero(), Size::new(135, 240));
+    let err = |e: &dyn core::fmt::Debug| anyhow!("{e:?}");
+    display.fill_solid(&area, Rgb565::BLACK).map_err(|e| err(&e))?;
+    let center = |font: &FontRenderer, text: &str, y: i32, color: Rgb565, display: &mut D| {
+        font.render_aligned(
+            text,
+            Point::new(67, y),
+            VerticalPosition::Center,
+            HorizontalAlignment::Center,
+            FontColor::Transparent(color),
+            display,
+        )
+        .map(|_| ())
+        .map_err(|e| err(&e))
+    };
+    let big = FontRenderer::new::<fonts::u8g2_font_logisoso92_tn>();
+    let value = FontRenderer::new::<fonts::u8g2_font_logisoso42_tf>();
+    let label = FontRenderer::new::<fonts::u8g2_font_helvB14_tf>();
+    match tile {
+        Tile::Digit(d) => center(&big, &d.to_string(), 120, DIGIT_COLOR, display),
+        Tile::Temperature(t) => {
+            center(&label, "TEMP", 40, LABEL_COLOR, display)?;
+            let text = t.map_or_else(|| "--".to_string(), |t| format!("{t}\u{b0}"));
+            center(&value, &text, 120, DIGIT_COLOR, display)?;
+            center(&label, "\u{b0}C", 200, LABEL_COLOR, display)
+        }
+        Tile::Message(big_text, small_text) => {
+            center(&value, big_text, 110, GEAR_COLOR, display)?;
+            center(&label, small_text, 170, LABEL_COLOR, display)
+        }
+        Tile::Outlook(None) => {
+            center(&label, "12H", 40, LABEL_COLOR, display)?;
+            center(&value, "--", 120, DIGIT_COLOR, display)
+        }
+        Tile::Outlook(Some(o)) => {
+            let title = match o.kind {
+                weather::Kind::Dry => "12H DRY",
+                weather::Kind::Rain => "12H RAIN",
+                weather::Kind::Snow => "12H SNOW",
+                weather::Kind::Mixed => "12H SLEET",
+            };
+            let color = if o.gear { GEAR_COLOR } else { DIGIT_COLOR };
+            center(&label, title, 40, LABEL_COLOR, display)?;
+            center(&value, &format!("{}%", o.pop_pct), 120, color, display)?;
+            center(&label, &format!("{}.{} mm", o.mm_tenths / 10, o.mm_tenths % 10), 200, LABEL_COLOR, display)
+        }
+    }
+}
+
+/// Local hour, minute, second for a Unix time, using the TZ rule set in `main`.
+fn local_hms(unix: i64) -> (u8, u8, u8) {
+    let t: sys::time_t = unix;
+    let mut tm = sys::tm::default();
+    // SAFETY: both pointers refer to live, properly aligned locals; localtime_r is reentrant.
+    unsafe { sys::localtime_r(&t, &mut tm) };
+    (tm.tm_hour as u8, tm.tm_min as u8, tm.tm_sec as u8)
+}
+
+fn set_system_time(unix: i64) {
+    let tv = sys::timeval { tv_sec: unix, tv_usec: 0 };
+    // SAFETY: `tv` is a valid timeval; a null time zone pointer is allowed.
+    unsafe { sys::settimeofday(&tv, core::ptr::null()) };
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
 
 fn main() -> anyhow::Result<()> {
-    esp_idf_svc::sys::link_patches();
+    sys::link_patches();
     esp_idf_svc::log::EspLogger::initialize_default();
-    // DIAGNOSTIC: wait so the serial log can be captured after a power cycle.
-    FreeRtos::delay_ms(5000);
     log::info!("EleksTubeHAX (Rust) for IPSTube H401/H402 starting");
 
-    let tz_offset_s = i64::from(TZ_OFFSET_MIN.parse::<i32>().map_err(|e| anyhow!("IPSTUBE_TZ_OFFSET_MIN: {e}"))?) * 60;
+    std::env::set_var("TZ", TZ);
+    // SAFETY: called once at start-up, before any other thread reads the time zone.
+    unsafe { sys::tzset() };
+
     let p = Peripherals::take()?;
     let pins = p.pins;
 
@@ -90,74 +227,83 @@ fn main() -> anyhow::Result<()> {
     }
     tft_enable.set_duty(255 - BRIGHTNESS)?;
 
-    log::info!("displays initialised, backlight on");
-
-    // DIAGNOSTIC: fill each display alone with its own colour to test the per-digit chip selects.
-    let test_colors = [Rgb565::RED, Rgb565::GREEN, Rgb565::BLUE, Rgb565::YELLOW, Rgb565::CYAN, Rgb565::MAGENTA];
-    let full = Rectangle::new(Point::zero(), Size::new(135, 240));
-    for (i, color) in test_colors.into_iter().enumerate() {
-        cs[i].set_low()?;
-        let r = display.fill_solid(&full, color);
-        cs[i].set_high()?;
-        log::info!("test pattern: digit {i} -> {r:?}");
-    }
-    FreeRtos::delay_ms(2000);
-
     let mut leds = backlights::Backlights::new(p.rmt.channel0, pins.gpio5)?;
     leds.fill(40, 12, 0)?;
 
+    // The RTC keeps UTC (as in the C++ firmware) and seeds the system clock until NTP syncs.
     let mut rtc = ds1302::Ds1302::new(pins.gpio21.into(), pins.gpio22.into(), pins.gpio19.into())?;
-    if rtc.read()?.is_none() {
-        log::warn!("DS1302 holds no valid time; starting it at 2026-01-01 00:00:00 UTC");
-        rtc.write(ds1302::DateTime { year: 2026, month: 1, day: 1, hour: 0, minute: 0, second: 0 })?;
+    match rtc.read()? {
+        Some(utc) => {
+            log::info!("RTC: {utc:?} UTC");
+            set_system_time(utc.to_unix());
+        }
+        None => log::warn!("RTC holds no valid time; waiting for NTP"),
     }
 
-    let font = FontRenderer::new::<fonts::u8g2_font_logisoso92_tn>();
-    let area = Rectangle::new(Point::zero(), Size::new(135, 240));
-    let mut shown = [None::<u8>; 6];
-    let mut last_logged_second = None;
+    let shared = Arc::new(net::Shared::default());
+    {
+        let settings = net::Settings { ssid: WIFI_SSID, password: WIFI_PASSWORD, ntp_server: NTP_SERVER, owm_city: OWM_CITY, owm_api_key: OWM_API_KEY };
+        net::start(p.modem, settings, shared.clone())?;
+    }
+
+    // The only button (GPIO0, BOOT), active low.
+    let mut button = PinDriver::input(pins.gpio0)?;
+    button.set_pull(Pull::Up)?;
+    let mut pressed_since: Option<std::time::Instant> = None;
+    let mut hold_handled = false;
+
+    let mut shown = [None::<Tile>; 6];
 
     loop {
-        match rtc.read()? {
-            Some(utc) => {
-                let t = ds1302::DateTime::from_unix(utc.to_unix() + tz_offset_s);
-                if last_logged_second != Some(t.second) {
-                    last_logged_second = Some(t.second);
-                    log::info!("RTC (UTC) {utc:?} -> shown {:02}:{:02}:{:02}", t.hour, t.minute, t.second);
-                }
-                let digits = [
-                    t.second % 10,
-                    t.second / 10,
-                    t.minute % 10,
-                    t.minute / 10,
-                    t.hour % 10,
-                    t.hour / 10,
-                ];
-                for (i, &d) in digits.iter().enumerate() {
-                    if shown[i] == Some(d) {
-                        continue;
-                    }
-                    cs[i].set_low()?;
-                    let drawn = display.fill_solid(&area, Rgb565::BLACK).map_err(|e| anyhow!("{e:?}")).and_then(|()| {
-                        font.render_aligned(
-                            char::from(b'0' + d),
-                            area.center(),
-                            VerticalPosition::Center,
-                            HorizontalAlignment::Center,
-                            FontColor::Transparent(DIGIT_COLOR),
-                            &mut display,
-                        )
-                        .map(|_| ())
-                        .map_err(|e| anyhow!("{e:?}"))
-                    });
-                    cs[i].set_high()?;
-                    log::info!("draw digit {i} = {d}: {drawn:?}");
-                    drawn?;
-                    shown[i] = Some(d);
-                }
-            }
-            None => log::warn!("DS1302 read returned no valid time"),
+        let now = now_unix();
+        if shared.ntp_synced.swap(false, Ordering::AcqRel) {
+            let utc = ds1302::DateTime::from_unix(now);
+            log::info!("NTP: time synced to {utc:?} UTC, updating RTC");
+            rtc.write(utc)?;
         }
-        FreeRtos::delay_ms(100);
+
+        let (hour, minute, _) = local_hms(now);
+        let weather = *shared.weather.lock().map_err(|_| anyhow!("weather lock poisoned"))?;
+        // Index 0 is the rightmost display, 5 the leftmost.
+        let (tile_temp, tile_outlook) = if shared.status() == net::Status::Wps {
+            (Tile::Message("WPS", "push router"), Tile::Message("WPS", "button now"))
+        } else {
+            (
+                Tile::Temperature(weather.map(|w| w.temp_c.round() as i32)),
+                Tile::Outlook(weather.map(|w| w.outlook.into())),
+            )
+        };
+        let tiles = [
+            tile_outlook,
+            tile_temp,
+            Tile::Digit(minute % 10),
+            Tile::Digit(minute / 10),
+            Tile::Digit(hour % 10),
+            Tile::Digit(hour / 10),
+        ];
+        for (i, &tile) in tiles.iter().enumerate() {
+            if shown[i] == Some(tile) {
+                continue;
+            }
+            cs[i].set_low()?;
+            let drawn = draw_tile(&mut display, tile);
+            cs[i].set_high()?;
+            drawn?;
+            shown[i] = Some(tile);
+        }
+
+        // Button: holding it for WPS_HOLD requests WPS (once per press).
+        if button.is_low() {
+            let since = *pressed_since.get_or_insert_with(std::time::Instant::now);
+            if !hold_handled && since.elapsed() >= WPS_HOLD && shared.status() != net::Status::Wps {
+                log::info!("button held: requesting WPS");
+                shared.wps_request.store(true, Ordering::Release);
+                hold_handled = true;
+            }
+        } else {
+            pressed_since = None;
+            hold_handled = false;
+        }
+        FreeRtos::delay_ms(50);
     }
 }
