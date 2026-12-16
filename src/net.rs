@@ -314,14 +314,22 @@ fn run(
             next_weather = Instant::now();
         }
         let quiet = shared.quiet.load(Ordering::Acquire);
-        let s = shared.settings()?;
-        if online && !quiet && !s.owm_api_key.is_empty() && Instant::now() >= next_weather {
-            match crate::weather::fetch(&s.owm_lat, &s.owm_lon, &s.owm_api_key) {
+        // Settings are copied only when a fetch is due, not on every tick.
+        let s = if online && !quiet && Instant::now() >= next_weather {
+            Some(shared.settings()?)
+        } else {
+            None
+        };
+        if let Some(s) = s.filter(|s| !s.owm_api_key.is_empty()) {
+            crate::heap::log("before weather fetch");
+            let fetched = crate::weather::fetch(&s.owm_lat, &s.owm_lon, &s.owm_api_key);
+            crate::heap::log("after weather fetch");
+            match fetched {
                 Ok(w) => {
                     log::info!(
                         "weather: {} hours, now {:?}",
-                        w.hours.len(),
-                        w.hours.first()
+                        w.hours().len(),
+                        w.hours().first()
                     );
                     *shared
                         .weather

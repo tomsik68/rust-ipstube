@@ -17,6 +17,7 @@
 mod backlights;
 mod canvas;
 mod ds1302;
+mod heap;
 mod net;
 mod settings;
 mod weather;
@@ -78,7 +79,7 @@ fn is_quiet(hour: u8, quiet: Option<(u8, u8)>) -> bool {
 fn current_hour_wet(weather: Option<&weather::Weather>, now: i64) -> bool {
     weather
         .and_then(|w| {
-            w.hours
+            w.hours()
                 .iter()
                 .find(|h| h.start <= now && now < h.start + 3600)
         })
@@ -137,24 +138,23 @@ impl HourPrecip {
 
 /// The two weather tiles for the forecast step shown at `now`.
 fn forecast_tiles(weather: Option<&weather::Weather>, now: i64) -> (Tile, Tile) {
-    let Some(w) = weather.filter(|w| !w.hours.is_empty()) else {
+    let Some(w) = weather else {
         return (Tile::HourTemp(None), Tile::HourPrecip(None));
     };
     // Never show the past: start at the hour that is running now (the data can be
     // older than an hour boundary), then the next 12.
-    let upcoming: Vec<&weather::Hour> = w
-        .hours
+    let mut upcoming = w
+        .hours()
         .iter()
         .filter(|h| h.start + 3600 > now)
-        .take(weather::HOURS)
-        .collect();
-    if upcoming.is_empty() {
+        .take(weather::HOURS);
+    if upcoming.clone().next().is_none() {
         return (Tile::HourTemp(None), Tile::HourPrecip(None));
     }
     // Every cycle has HOURS steps and starts with the current hour; a step whose hour is
     // missing (stale data) shows `--` instead of jumping to another hour.
     let step = (now / HOUR_STEP_SECS).rem_euclid(weather::HOURS as i64) as usize;
-    let Some(&h) = upcoming.get(step) else {
+    let Some(h) = upcoming.nth(step) else {
         return (Tile::HourTemp(None), Tile::HourPrecip(None));
     };
     let hour = (step != 0).then(|| local_hms(h.start).0);
@@ -371,6 +371,9 @@ fn main() -> anyhow::Result<()> {
     sys::link_patches();
     esp_idf_svc::log::EspLogger::initialize_default();
     log::info!("EleksTubeHAX (Rust) for IPSTube H401/H402 starting");
+    // SAFETY: reads a value set by the bootloader.
+    log::info!("reset reason: {}", unsafe { sys::esp_reset_reason() });
+    heap::log("boot");
 
     // Settings: build values from local.env, overridden by what the web page stored in NVS.
     let nvs = esp_idf_svc::nvs::EspDefaultNvsPartition::take()?;
@@ -478,6 +481,8 @@ fn main() -> anyhow::Result<()> {
     let mut hold_handled = false;
 
     let mut shown = [None::<Tile>; 6];
+    heap::log("start-up done");
+    let mut next_heap_log = std::time::Instant::now();
 
     loop {
         if shared.settings_changed.swap(false, Ordering::AcqRel) {
@@ -581,6 +586,10 @@ fn main() -> anyhow::Result<()> {
         } else {
             pressed_since = None;
             hold_handled = false;
+        }
+        if std::time::Instant::now() >= next_heap_log {
+            heap::log("running");
+            next_heap_log += heap::LOG_INTERVAL;
         }
         FreeRtos::delay_ms(50);
     }
