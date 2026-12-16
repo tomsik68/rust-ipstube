@@ -367,9 +367,22 @@ fn now_unix() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
-fn main() -> anyhow::Result<()> {
+fn main() {
     sys::link_patches();
     esp_idf_svc::log::EspLogger::initialize_default();
+    // If `run` gives up, reboot: returning from `main` would only end this task and
+    // leave the displays frozen while the network tasks keep the chip alive.
+    if let Err(e) = run() {
+        log::error!("main loop failed, restarting: {e:?}");
+    } else {
+        log::error!("main loop ended, restarting");
+    }
+    FreeRtos::delay_ms(1000); // let the log reach the serial port
+    // SAFETY: plain reboot request, never returns.
+    unsafe { sys::esp_restart() };
+}
+
+fn run() -> anyhow::Result<()> {
     log::info!("EleksTubeHAX (Rust) for IPSTube H401/H402 starting");
     // SAFETY: reads a value set by the bootloader.
     log::info!("reset reason: {}", unsafe { sys::esp_reset_reason() });
@@ -484,7 +497,15 @@ fn main() -> anyhow::Result<()> {
     heap::log("start-up done");
     let mut next_heap_log = std::time::Instant::now();
 
+    // The task watchdog resets the chip if this loop stops running (see sdkconfig.defaults).
+    // SAFETY: subscribes the calling task (null = current task) to the task watchdog.
+    sys::esp!(unsafe { sys::esp_task_wdt_add(std::ptr::null_mut()) })?;
+
+    // Errors from the hardware below are logged and retried on the next pass:
+    // a single glitch must not stop the clock.
     loop {
+        // SAFETY: feeds the watchdog for the current task, subscribed above.
+        unsafe { sys::esp_task_wdt_reset() };
         if shared.settings_changed.swap(false, Ordering::AcqRel) {
             let new = shared.settings()?;
             if new.tz != cfg.tz {
@@ -496,7 +517,9 @@ fn main() -> anyhow::Result<()> {
         if shared.ntp_synced.swap(false, Ordering::AcqRel) {
             let utc = ds1302::DateTime::from_unix(now);
             log::info!("NTP: time synced to {utc:?} UTC, updating RTC");
-            rtc.write(utc)?;
+            if let Err(e) = rtc.write(utc) {
+                log::warn!("RTC write failed (retried on the next NTP sync): {e:?}");
+            }
         }
 
         let (hour, minute, _) = local_hms(now);
@@ -511,9 +534,13 @@ fn main() -> anyhow::Result<()> {
             BRIGHTNESS
         };
         if wanted_brightness != brightness {
-            log::info!("display brightness {brightness} -> {wanted_brightness}");
-            tft_enable.set_duty(255 - wanted_brightness)?;
-            brightness = wanted_brightness;
+            match tft_enable.set_duty(255 - wanted_brightness) {
+                Ok(()) => {
+                    log::info!("display brightness {brightness} -> {wanted_brightness}");
+                    brightness = wanted_brightness;
+                }
+                Err(e) => log::warn!("setting display brightness failed: {e:?}"),
+            }
         }
 
         // Backlight LEDs: off in quiet hours, else per mode.
@@ -537,8 +564,10 @@ fn main() -> anyhow::Result<()> {
             }
         };
         if wanted != led_color {
-            leds.fill(wanted.0, wanted.1, wanted.2)?;
-            led_color = wanted;
+            match leds.fill(wanted.0, wanted.1, wanted.2) {
+                Ok(()) => led_color = wanted,
+                Err(e) => log::warn!("setting backlight LEDs failed: {e:?}"),
+            }
         }
         let (tile_temp, tile_precip) = if shared.status() == net::Status::Wps {
             (
@@ -566,13 +595,20 @@ fn main() -> anyhow::Result<()> {
             if shown[i] == Some(tile) {
                 continue;
             }
-            cs[i].set_low()?;
             // Draw off-screen, then replace the display's content in one transfer.
-            let drawn = draw_tile(&mut canvas, tile)
+            let drawn = cs[i]
+                .set_low()
+                .map_err(anyhow::Error::from)
+                .and_then(|()| draw_tile(&mut canvas, tile))
                 .and_then(|()| canvas.flush(&mut display).map_err(|e| anyhow!("{e:?}")));
-            cs[i].set_high()?;
-            drawn?;
-            shown[i] = Some(tile);
+            let deselected = cs[i].set_high().map_err(anyhow::Error::from);
+            match drawn.and(deselected) {
+                Ok(()) => shown[i] = Some(tile),
+                Err(e) => {
+                    log::warn!("drawing display {i} failed (redrawn next pass): {e:?}");
+                    shown[i] = None;
+                }
+            }
         }
 
         // Button: holding it for WPS_HOLD requests WPS (once per press).
